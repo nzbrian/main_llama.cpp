@@ -4,6 +4,9 @@
 #include "log.h"
 #include "llama.h"
 
+#include "ggml-backend.h"
+#include "gguf.h"
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -17,7 +20,10 @@
 #include <mutex>
 #include <random>
 #include <sstream>
+#include <string>
 #include <thread>
+#include <utility>
+#include <vector>
 #include <vector>
 
 #if defined(_MSC_VER)
@@ -1672,6 +1678,176 @@ static void multiple_choice_score(llama_context * ctx, const common_params & par
     LOG_INF("\n");
 }
 
+// ---------------------------------------------------------------------------
+// SPIKE (loq): swap one resident tensor for the same tensor at a different
+// quantisation type, read out of another GGUF. This is the go/no-go test for
+// keeping one model loaded across a whole `loq budget --build-database` ring:
+// if a loaded model can be retyped in place and still measure what a real file
+// of that shape measures, the ~2 min per-candidate load disappears; if it
+// cannot, the ring keeps paying it.
+//
+// Env-var driven on purpose. It is a probe of what llama.cpp allows, not a
+// feature, and it must be runnable against the same binary as the untouched
+// path so the two Mean KLDs can be compared line for line.
+//
+// Declared in src/llama-model.h, which a tool has no business including. The
+// real feature would put this behind an LLAMA_API inside llama, where the model
+// internals already live.
+extern const std::vector<std::pair<std::string, ggml_tensor *>> &
+    llama_internal_get_tensor_map(const llama_model * model);
+
+static bool loq_swap_tensor(llama_context * ctx, const char * name, const char * path) {
+    const llama_model * model = llama_get_model(ctx);
+
+    ggml_tensor * t = nullptr;
+    for (const auto & it : llama_internal_get_tensor_map(model)) {
+        if (it.first == name) {
+            t = it.second;
+            break;
+        }
+    }
+    if (!t) {
+        LOG_ERR("%s: no tensor '%s' in the loaded model\n", __func__, name);
+        return false;
+    }
+
+    struct gguf_init_params params = { /*.no_alloc =*/ true, /*.ctx =*/ nullptr };
+    struct gguf_context * g = gguf_init_from_file(path, params);
+    if (!g) {
+        LOG_ERR("%s: failed to read %s\n", __func__, path);
+        return false;
+    }
+    const int idx = gguf_find_tensor(g, name);
+    if (idx < 0) {
+        LOG_ERR("%s: %s has no tensor '%s'\n", __func__, path, name);
+        gguf_free(g);
+        return false;
+    }
+
+    const enum ggml_type new_type = gguf_get_tensor_type(g, idx);
+    const size_t new_bytes         = gguf_get_tensor_size(g, idx);
+    const size_t old_bytes         = ggml_nbytes(t);
+    const enum ggml_type old_type  = t->type;
+
+    // The spike writes into the buffer llama.cpp allocated at load, so it can
+    // only ever shrink a tensor. Growing is the part the real feature has to
+    // solve (reserve the largest menu variant up front), and saying so here is
+    // the point: do not let a silent overflow look like a successful swap.
+    if (new_bytes > old_bytes) {
+        LOG_ERR("%s: %s %s -> %s needs %zu bytes, the resident buffer holds %zu\n",
+                __func__, name, ggml_type_name(old_type), ggml_type_name(new_type),
+                new_bytes, old_bytes);
+        gguf_free(g);
+        return false;
+    }
+    const int64_t * file_ne = gguf_get_tensor_ne(g, idx);
+    int64_t file_elements = 1;
+    for (int i = 0; i < GGML_MAX_DIMS; ++i) {
+        file_elements *= file_ne[i];
+    }
+    if (ggml_nelements(t) != file_elements) {
+        LOG_ERR("%s: '%s' has %lld elements in %s, %lld in the model - not the same tensor\n",
+                __func__, name, (long long) file_elements, path,
+                (long long) ggml_nelements(t));
+        gguf_free(g);
+        return false;
+    }
+
+    std::vector<uint8_t> buf(new_bytes);
+    {
+        FILE * f = fopen(path, "rb");
+        if (!f) {
+            LOG_ERR("%s: cannot open %s\n", __func__, path);
+            gguf_free(g);
+            return false;
+        }
+        const long off = (long) (gguf_get_data_offset(g) + gguf_get_tensor_offset(g, idx));
+        if (fseek(f, off, SEEK_SET) != 0 || fread(buf.data(), 1, new_bytes, f) != new_bytes) {
+            LOG_ERR("%s: cannot read %zu bytes of '%s' from %s\n", __func__, new_bytes, name, path);
+            fclose(f);
+            gguf_free(g);
+            return false;
+        }
+        fclose(f);
+    }
+    gguf_free(g);
+
+    // Write first, then retype: the geometry the backends read must never
+    // describe bytes that are not there. ggml_backend_tensor_set is the same
+    // call the LoRA path uses to write loaded weights, so it is the sanctioned
+    // way into a device buffer.
+    ggml_backend_tensor_set(t, buf.data(), 0, new_bytes);
+
+    t->type  = new_type;
+    t->nb[0] = ggml_type_size(new_type);
+    t->nb[1] = t->nb[0] * (t->ne[0] / ggml_blck_size(new_type));
+    t->nb[2] = t->nb[1] * t->ne[1];
+    t->nb[3] = t->nb[2] * t->ne[2];
+
+    LOG_INF("%s: swapped '%s' %s -> %s (%zu -> %zu bytes)\n",
+            __func__, name, ggml_type_name(old_type), ggml_type_name(new_type),
+            old_bytes, new_bytes);
+    return true;
+}
+
+// Returns false on a requested-but-failed swap; true when nothing was asked for.
+static bool loq_apply_env_swaps(llama_context * ctx) {
+    const char * name = getenv("LOQ_SWAP_TENSOR");
+    const char * path = getenv("LOQ_SWAP_FROM");
+    if (name == nullptr || path == nullptr) {
+        if (name != nullptr || path != nullptr) {
+            LOG_ERR("%s: set both LOQ_SWAP_TENSOR and LOQ_SWAP_FROM\n", __func__);
+            return false;
+        }
+        return true;
+    }
+    return loq_swap_tensor(ctx, name, path);
+}
+
+static void kl_divergence(llama_context * ctx, const common_params & params);
+
+// The shape the resident worker actually needs: load once, then
+// (retensor -> full KL pass) x N, in one process. A swap that measures right
+// exactly once is not enough - the caches that can hold the first type are the
+// CUDA graph, the backend scheduler's plan and the Vulkan descriptor state, and
+// each only goes stale on the second and later candidate.
+//
+// LOQ_SWAP_SEQ="file1,file2,..." applies each in turn, with a KL pass after
+// each, and prints what it measured. An empty first entry means "measure the
+// model as loaded", which is the reference the rest are compared against.
+static bool loq_swap_sequence(llama_context * ctx, const common_params & params) {
+    const char * seq_env = getenv("LOQ_SWAP_SEQ");
+    if (seq_env == nullptr) {
+        return true;
+    }
+    const std::string seq(seq_env);
+    size_t start = 0;
+    int    step  = 0;
+    while (start <= seq.size()) {
+        const size_t comma = seq.find(',', start);
+        std::string path = seq.substr(start, comma == std::string::npos ? std::string::npos : comma - start);
+        LOG_INF("%s: ===== candidate %d: %s =====\n", __func__, step,
+                path.empty() ? "(as loaded)" : path.c_str());
+        if (!path.empty()) {
+            const char * name = getenv("LOQ_SWAP_TENSOR");
+            if (name == nullptr) {
+                LOG_ERR("%s: LOQ_SWAP_TENSOR is required with LOQ_SWAP_SEQ\n", __func__);
+                return false;
+            }
+            if (!loq_swap_tensor(ctx, name, path.c_str())) {
+                return false;
+            }
+        }
+        kl_divergence(ctx, params);
+        ++step;
+        if (comma == std::string::npos) {
+            break;
+        }
+        start = comma + 1;
+    }
+    return true;
+}
+
 static void kl_divergence(llama_context * ctx, const common_params & params) {
     const llama_model * model = llama_get_model(ctx);
     const llama_vocab * vocab = llama_model_get_vocab(model);
@@ -2086,6 +2262,15 @@ int llama_perplexity(int argc, char ** argv) {
     }
 
     struct results_perplexity results;
+    if (!loq_swap_sequence(ctx, params)) {
+        return 1;  // llama_init owns the model and the context
+    }
+    if (params.kl_divergence && getenv("LOQ_SWAP_SEQ") != nullptr) {
+        return 0;  // the sequence above already ran every KL pass
+    }
+    if (!loq_apply_env_swaps(ctx)) {
+        return 1;
+    }
     if (params.hellaswag) {
         hellaswag_score(ctx, params);
     } else if (params.winogrande) {
