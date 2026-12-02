@@ -1775,6 +1775,18 @@ static void kl_divergence(llama_context * ctx, const common_params & params) {
 
     const int first = n_ctx/2;
 
+    // Phase timing for the KL replay. Off unless LOQ_KL_TIMING is set, so the
+    // steady-state path pays one branch per phase. The split matters because
+    // the model forward is not the whole of a short pass: what is left over is
+    // the logits copy and the CPU-side KLD reduction, and only this table says
+    // which of them to optimize.
+    const bool kl_timing = getenv("LOQ_KL_TIMING") != nullptr;
+    double t_ph_eval = 0.0, t_ph_fetch = 0.0, t_ph_read = 0.0, t_ph_kld = 0.0;
+    const auto kl_now = [] { return std::chrono::high_resolution_clock::now(); };
+    auto kl_add = [] (double & acc, const std::chrono::high_resolution_clock::time_point & t0) {
+        acc += std::chrono::duration<double>(std::chrono::high_resolution_clock::now() - t0).count();
+    };
+
     for (int i = 0; i < n_chunk; i += n_seq) {
         const int start =     i * n_ctx;
         const int end   = start + n_ctx;
@@ -1782,6 +1794,7 @@ static void kl_divergence(llama_context * ctx, const common_params & params) {
         const int n_seq_batch = std::min(n_seq, n_chunk - i);
 
         const auto t_start = std::chrono::high_resolution_clock::now();
+        const auto t_e0 = kl_now();
 
         // clear the KV cache
         llama_memory_clear(llama_get_memory(ctx), true);
@@ -1825,6 +1838,7 @@ static void kl_divergence(llama_context * ctx, const common_params & params) {
                 logits.insert(logits.end(), batch_logits, batch_logits + size_t(n_outputs) * n_vocab);
             }
         }
+        if (kl_timing) { kl_add(t_ph_eval, t_e0); }
 
         if (i == 0) {
             llama_synchronize(ctx);
@@ -1843,15 +1857,21 @@ static void kl_divergence(llama_context * ctx, const common_params & params) {
 
         // Read log probs for each sequence in the batch
         for (int seq = 0; seq < n_seq_batch; seq++) {
+            const auto t_r = kl_now();
             if (in.read((char *)log_probs_uint16.data(), log_probs_uint16.size()*sizeof(uint16_t)).fail()) {
                 LOG_ERR("%s: failed reading log-probs for chunk %d\n", __func__, i + seq);
                 return;
             }
+            if (kl_timing) { kl_add(t_ph_read, t_r); }
 
+            const auto t_f = kl_now();
             const float * all_logits = num_batches > 1 ? logits.data() : llama_get_logits_ith(ctx, seq*n_ctx + first);
+            if (kl_timing) { kl_add(t_ph_fetch, t_f); }
 
+            const auto t_k = kl_now();
             process_logits(n_vocab, all_logits, tokens.data() + start + seq*n_ctx + first, n_ctx - 1 - first,
                     workers, log_probs_uint16, kld, kld_ptr, p_diff_ptr);
+            if (kl_timing) { kl_add(t_ph_kld, t_k); }
             p_diff_ptr += n_ctx - 1 - first;
             kld_ptr    += n_ctx - 1 - first;
 
@@ -1884,6 +1904,15 @@ static void kl_divergence(llama_context * ctx, const common_params & params) {
         }
 
         logits.clear();
+    }
+
+    if (kl_timing) {
+        const double per_chunk = n_chunk > 0 ? 1.0 / n_chunk : 0.0;
+        LOG_INF("%s: timing over %d chunks (s/chunk): eval=%.3f logits_fetch=%.3f base_read=%.3f kld_math=%.3f\n",
+                __func__, n_chunk,
+                t_ph_eval * per_chunk, t_ph_fetch * per_chunk, t_ph_read * per_chunk, t_ph_kld * per_chunk);
+        LOG_INF("%s: timing totals (s): eval=%.2f logits_fetch=%.2f base_read=%.2f kld_math=%.2f\n",
+                __func__, t_ph_eval, t_ph_fetch, t_ph_read, t_ph_kld);
     }
 
     LOG("\n");
