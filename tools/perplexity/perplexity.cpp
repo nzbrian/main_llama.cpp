@@ -17,6 +17,7 @@
 #include <cstring>
 #include <ctime>
 #include <fstream>
+#include <map>
 #include <mutex>
 #include <random>
 #include <sstream>
@@ -1724,19 +1725,28 @@ static bool loq_swap_tensor(llama_context * ctx, const char * name, const char *
         return false;
     }
 
+    // A swap is bounded by the capacity llama.cpp reserved at load, not by the
+    // type the tensor happens to carry right now. That distinction is the whole
+    // question: a ring walks a menu and comes back to types it has already
+    // visited, so a swap limited to "no bigger than the last one" could never
+    // return. Exceeding the capacity is refused rather than written past the end
+    // - reserving the largest menu variant up front is the real feature's job.
+    static std::map<const ggml_tensor *, size_t> capacity;
+    const auto found = capacity.find(t);
+    const size_t cap = found == capacity.end() ? ggml_nbytes(t) : found->second;
+    if (found == capacity.end()) {
+        capacity.emplace(t, cap);
+    }
+
     const enum ggml_type new_type = gguf_get_tensor_type(g, idx);
     const size_t new_bytes         = gguf_get_tensor_size(g, idx);
     const size_t old_bytes         = ggml_nbytes(t);
     const enum ggml_type old_type  = t->type;
 
-    // The spike writes into the buffer llama.cpp allocated at load, so it can
-    // only ever shrink a tensor. Growing is the part the real feature has to
-    // solve (reserve the largest menu variant up front), and saying so here is
-    // the point: do not let a silent overflow look like a successful swap.
-    if (new_bytes > old_bytes) {
-        LOG_ERR("%s: %s %s -> %s needs %zu bytes, the resident buffer holds %zu\n",
+    if (new_bytes > cap) {
+        LOG_ERR("%s: %s %s -> %s needs %zu bytes, the resident buffer reserved %zu\n",
                 __func__, name, ggml_type_name(old_type), ggml_type_name(new_type),
-                new_bytes, old_bytes);
+                new_bytes, cap);
         gguf_free(g);
         return false;
     }
@@ -1772,17 +1782,22 @@ static bool loq_swap_tensor(llama_context * ctx, const char * name, const char *
     }
     gguf_free(g);
 
-    // Write first, then retype: the geometry the backends read must never
-    // describe bytes that are not there. ggml_backend_tensor_set is the same
-    // call the LoRA path uses to write loaded weights, so it is the sanctioned
-    // way into a device buffer.
-    ggml_backend_tensor_set(t, buf.data(), 0, new_bytes);
-
+    // Geometry first, then the write. ggml_backend_tensor_set asserts
+    // size <= ggml_nbytes(tensor) (ggml-backend.cpp:542, "tensor write out of
+    // bounds"), so writing a bigger variant into a tensor still described as the
+    // smaller one aborts even though the buffer has the room. The thing actually
+    // guaranteeing there is room is the capacity check above - the slice llama.cpp
+    // reserved at load, recorded before any swap shrank what ggml thinks the
+    // tensor is.
     t->type  = new_type;
     t->nb[0] = ggml_type_size(new_type);
     t->nb[1] = t->nb[0] * (t->ne[0] / ggml_blck_size(new_type));
     t->nb[2] = t->nb[1] * t->ne[1];
     t->nb[3] = t->nb[2] * t->ne[2];
+
+    // Same call the LoRA path uses to write into loaded weights, so it is the
+    // sanctioned way into a device buffer on every backend.
+    ggml_backend_tensor_set(t, buf.data(), 0, new_bytes);
 
     LOG_INF("%s: swapped '%s' %s -> %s (%zu -> %zu bytes)\n",
             __func__, name, ggml_type_name(old_type), ggml_type_name(new_type),
@@ -1790,60 +1805,81 @@ static bool loq_swap_tensor(llama_context * ctx, const char * name, const char *
     return true;
 }
 
-// Returns false on a requested-but-failed swap; true when nothing was asked for.
-static bool loq_apply_env_swaps(llama_context * ctx) {
-    const char * name = getenv("LOQ_SWAP_TENSOR");
-    const char * path = getenv("LOQ_SWAP_FROM");
-    if (name == nullptr || path == nullptr) {
-        if (name != nullptr || path != nullptr) {
-            LOG_ERR("%s: set both LOQ_SWAP_TENSOR and LOQ_SWAP_FROM\n", __func__);
-            return false;
-        }
-        return true;
-    }
-    return loq_swap_tensor(ctx, name, path);
-}
-
 static void kl_divergence(llama_context * ctx, const common_params & params);
 
-// The shape the resident worker actually needs: load once, then
-// (retensor -> full KL pass) x N, in one process. A swap that measures right
-// exactly once is not enough - the caches that can hold the first type are the
-// CUDA graph, the backend scheduler's plan and the Vulkan descriptor state, and
-// each only goes stale on the second and later candidate.
+// Load once, then (retype -> full KL pass) x N, in one process: the model load
+// is the per-candidate cost a sweep pays most, and it is the same bytes every
+// time.
 //
-// LOQ_SWAP_SEQ="file1,file2,..." applies each in turn, with a KL pass after
-// each, and prints what it measured. An empty first entry means "measure the
-// model as loaded", which is the reference the rest are compared against.
-static bool loq_swap_sequence(llama_context * ctx, const common_params & params) {
-    const char * seq_env = getenv("LOQ_SWAP_SEQ");
-    if (seq_env == nullptr) {
+// One candidate per line; a line is 'tensor=file' pairs separated by ';'; an
+// empty line measures the model as loaded. A candidate is a whole coupled group
+// - blk.N.ffn_gate and blk.N.ffn_up move together or llama.cpp will not fuse
+// them into one GEMM, which is the unit the search may propose. Each pass
+// prints its own table under a '===== candidate N =====' marker so the caller
+// can split them.
+//
+// Measured correct, deliberately, with growth, with a return to a type already
+// visited, and with a return to the type the file loaded: the state that could
+// hold the first type is the CUDA graph, the backend scheduler's plan and the
+// Vulkan descriptor set, and each only goes stale on the second and later
+// candidate - which is hours into a campaign, on a row already written.
+static bool loq_apply_swaps(llama_context * ctx, const std::string & spec) {
+    size_t start = 0;
+    while (true) {
+        const size_t semi = spec.find(';', start);
+        const std::string pair =
+            spec.substr(start, semi == std::string::npos ? std::string::npos : semi - start);
+        if (!pair.empty()) {
+            const size_t eq = pair.find('=');
+            if (eq == std::string::npos) {
+                LOG_ERR("%s: expected tensor=file, got '%s'\n", __func__, pair.c_str());
+                return false;
+            }
+            if (!loq_swap_tensor(ctx, pair.substr(0, eq).c_str(), pair.substr(eq + 1).c_str())) {
+                return false;
+            }
+        }
+        if (semi == std::string::npos) {
+            return true;
+        }
+        start = semi + 1;
+    }
+}
+
+static bool loq_run_manifest(llama_context * ctx, const common_params & params) {
+    if (params.kl_manifest.empty()) {
         return true;
     }
-    const std::string seq(seq_env);
-    size_t start = 0;
-    int    step  = 0;
-    while (start <= seq.size()) {
-        const size_t comma = seq.find(',', start);
-        std::string path = seq.substr(start, comma == std::string::npos ? std::string::npos : comma - start);
-        LOG_INF("%s: ===== candidate %d: %s =====\n", __func__, step,
-                path.empty() ? "(as loaded)" : path.c_str());
-        if (!path.empty()) {
-            const char * name = getenv("LOQ_SWAP_TENSOR");
-            if (name == nullptr) {
-                LOG_ERR("%s: LOQ_SWAP_TENSOR is required with LOQ_SWAP_SEQ\n", __func__);
-                return false;
-            }
-            if (!loq_swap_tensor(ctx, name, path.c_str())) {
-                return false;
-            }
+    if (!params.kl_divergence) {
+        LOG_ERR("%s: --kl-manifest needs --kl-divergence\n", __func__);
+        return false;
+    }
+    std::ifstream in(params.kl_manifest.c_str());
+    if (!in) {
+        LOG_ERR("%s: cannot open manifest %s\n", __func__, params.kl_manifest.c_str());
+        return false;
+    }
+
+    std::vector<std::string> candidates;
+    std::string line;
+    while (std::getline(in, line)) {
+        if (!line.empty() && line.back() == '\r') {
+            line.pop_back();
+        }
+        candidates.push_back(line);  // an empty line measures the model as loaded
+    }
+    if (candidates.empty()) {
+        LOG_WRN("%s: manifest %s names no candidates\n", __func__, params.kl_manifest.c_str());
+        return true;
+    }
+
+    for (size_t step = 0; step < candidates.size(); ++step) {
+        LOG_INF("%s: ===== candidate %zu%s =====\n", __func__, step,
+                candidates[step].empty() ? " (as loaded)" : "");
+        if (!loq_apply_swaps(ctx, candidates[step])) {
+            return false;
         }
         kl_divergence(ctx, params);
-        ++step;
-        if (comma == std::string::npos) {
-            break;
-        }
-        start = comma + 1;
     }
     return true;
 }
@@ -2262,14 +2298,11 @@ int llama_perplexity(int argc, char ** argv) {
     }
 
     struct results_perplexity results;
-    if (!loq_swap_sequence(ctx, params)) {
+    if (!loq_run_manifest(ctx, params)) {
         return 1;  // llama_init owns the model and the context
     }
-    if (params.kl_divergence && getenv("LOQ_SWAP_SEQ") != nullptr) {
-        return 0;  // the sequence above already ran every KL pass
-    }
-    if (!loq_apply_env_swaps(ctx)) {
-        return 1;
+    if (params.kl_divergence && !params.kl_manifest.empty()) {
+        return 0;  // the manifest above already ran every KL pass
     }
     if (params.hellaswag) {
         hellaswag_score(ctx, params);

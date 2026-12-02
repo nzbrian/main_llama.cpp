@@ -542,6 +542,9 @@ struct common_params {
     std::string input_prefix         = ""; // string to prefix user inputs with                             // NOLINT
     std::string input_suffix         = ""; // string to suffix user inputs with                             // NOLINT
     std::string logits_file          = ""; // file for saving *all* logits                                  // NOLINT
+    // one-candidate-per-line list of tensor=gguf overrides applied between KL passes,
+    // so a whole sweep column costs one model load instead of one per candidate
+    std::string kl_manifest          = "";
     std::string path_prompts_log_dir = ""; // directory with logged prompts                                 // NOLINT
 
     // llama-debug specific options

@@ -2500,6 +2500,18 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_PERPLEXITY}));
     add_opt(common_arg(
+        {"--kl-manifest"}, "FNAME",
+        "with --kl-divergence: measure every candidate in FNAME in one process. One candidate\n"
+        "per line, a line is 'tensor=file' pairs separated by ';', an empty line measures the\n"
+        "model as loaded. Each line retypes the named tensors in the already-loaded model from\n"
+        "the bytes in file, so a sweep of one group across a menu costs one model load instead\n"
+        "of one per candidate. A variant no larger than what the loaded file reserved for that\n"
+        "tensor is refused.",
+        [](common_params & params, const std::string & value) {
+            params.kl_manifest = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_PERPLEXITY}));
+    add_opt(common_arg(
         {"--ppl-stride"}, "N",
         string_format("stride for perplexity calculation (default: %d)", params.ppl_stride),
         [](common_params & params, int value) {
