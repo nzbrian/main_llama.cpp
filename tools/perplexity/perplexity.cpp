@@ -1799,6 +1799,20 @@ static bool loq_swap_tensor(llama_context * ctx, const char * name, const char *
     // sanctioned way into a device buffer on every backend.
     ggml_backend_tensor_set(t, buf.data(), 0, new_bytes);
 
+    // Re-run the buffer's own per-tensor init so the trailing padding region for
+    // the NEW type is zeroed, exactly as it is when the tensor is loaded at this
+    // type. GPU quantised matmul kernels (CUDA MMVQ/MMQ, and the equivalents on
+    // other backends) read the last row padded up to MATRIX_ROW_PADDING; on a
+    // demotion (e.g. Q8_0 -> Q5_0) the bytes in [new_bytes, padded_size) would
+    // otherwise still be the *previous*, larger type's data, and the kernel reads
+    // them as part of that padded tile. That stale tail is a small, deterministic,
+    // GPU-only divergence from the same bytes loaded from a file (absent on CPU,
+    // which has no such row padding). init_tensor is the load-time zero-fill, so
+    // re-using it here makes a swapped tensor byte-for-byte equivalent to a loaded
+    // one in every region the kernels read. It is a no-op on backends/buffers
+    // without an init_tensor hook.
+    ggml_backend_buffer_init_tensor(t->buffer, t);
+
     LOG_INF("%s: swapped '%s' %s -> %s (%zu -> %zu bytes)\n",
             __func__, name, ggml_type_name(old_type), ggml_type_name(new_type),
             old_bytes, new_bytes);
