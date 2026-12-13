@@ -1813,6 +1813,12 @@ static bool loq_swap_tensor(llama_context * ctx, const char * name, const char *
     // without an init_tensor hook.
     ggml_backend_buffer_init_tensor(t->buffer, t);
 
+    // The graph built on the tensor's OLD type cannot be reused: reuse compares
+    // topology params, not tensor types, so a reused graph computes on the old
+    // shape. Measured on CUDA and ROCm: a shrink's pass followed by a grow
+    // produced NaN logits, and identical logits with reuse disabled.
+    llama_loq_graph_invalidate(ctx);
+
     LOG_INF("%s: swapped '%s' %s -> %s (%zu -> %zu bytes)\n",
             __func__, name, ggml_type_name(old_type), ggml_type_name(new_type),
             old_bytes, new_bytes);

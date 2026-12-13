@@ -212,6 +212,11 @@ struct llama_context {
     llama_perf_context_data perf_get_data() const;
     void perf_reset();
 
+    // Drop the cached graph result so the next decode rebuilds it. A weight
+    // retype (loq resident screens) changes tensor types the reuse test cannot
+    // see, and a reused graph computes on the old topology.
+    void loq_graph_invalidate();
+
     llama_memory_breakdown memory_breakdown() const;
 
     //

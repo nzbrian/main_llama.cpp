@@ -777,6 +777,12 @@ extern "C" {
     // Memory
     //
 
+    // Drop the context's cached graph result. Call after a weight retype: graph
+    // reuse cannot see a tensor's new type, and a reused graph computes on the
+    // old one (measured: a q8_0->q5_0 pass then a grow to q8_0 produced NaN
+    // logits on CUDA and ROCm, and identical logits with reuse disabled).
+    LLAMA_API void llama_loq_graph_invalidate(struct llama_context * ctx);
+
     // Clear the memory contents
     // If data == true, the data buffers will also be cleared together with the metadata
     LLAMA_API void llama_memory_clear(

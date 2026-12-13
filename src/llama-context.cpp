@@ -4924,6 +4924,22 @@ int32_t llama_set_adapter_cvec(
 // memory
 //
 
+void llama_context::loq_graph_invalidate() {
+    for (auto & res : gf_res_prev) {
+        res->reset();
+    }
+    gf_res_prev_active = nullptr;
+}
+
+// C ABI for callers that retype weights in place (loq_resident_cpp.cpp,
+// tools/perplexity loq_swap_tensor).
+void llama_loq_graph_invalidate(llama_context * ctx) {
+    if (!ctx) {
+        return;
+    }
+    ctx->loq_graph_invalidate();
+}
+
 void llama_memory_clear(llama_memory_t mem, bool data) {
     if (!mem) {
         return;
